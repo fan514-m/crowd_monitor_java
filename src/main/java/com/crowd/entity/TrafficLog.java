@@ -14,6 +14,24 @@ public class TrafficLog {
     private Integer countNum;
     private String sourceType; // "VIDEO" or "WIFI"
     private LocalDateTime logTime;
+    private Double confidence;
+    private Integer fusedCount; // 融合后的流量
+
+    public Integer getFusedCount() {
+        return fusedCount;
+    }
+
+    public void setFusedCount(Integer fusedCount) {
+        this.fusedCount = fusedCount;
+    }
+
+    public Double getConfidence() {
+        return confidence;
+    }
+
+    public void setConfidence(Double confidence) {
+        this.confidence = confidence;
+    }
 
     // 在 TrafficLog.java 中添加
     private Integer isAlarm;

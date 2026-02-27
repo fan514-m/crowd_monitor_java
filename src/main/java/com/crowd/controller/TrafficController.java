@@ -25,64 +25,80 @@ public class TrafficController {
     @Autowired private HeatmapMapper heatmapMapper;
     @Autowired private DeviceMapper deviceMapper; // 注入 DeviceMapper
 
-    // 1. 接收数据 (含设备自动注册/保活逻辑)
+    /**
+     * 核心融合算法函数 (Fusion Operator)
+     * 逻辑：N_fused = (N1*C1 + N2*C2) / (C1 + C2)
+     */
+    private int calculateFusedCount(int currentCount, double currentConf, TrafficLog otherLog) {
+        // 如果没有“另一半”数据，直接返回当前人数
+        if (otherLog == null || otherLog.getConfidence() == null) {
+            return  currentCount;
+        }
+
+        int n1 = currentCount;
+        double c1 = currentConf;
+        int n2 = otherLog.getCountNum();
+        double c2 = otherLog.getConfidence();
+
+        // 防止分母为 0 的极端情况
+        if (c1 + c2 == 0) {
+            return (int) Math.round((n1 + n2) / 2.0);
+        }
+
+        // 加权融合公式
+        return (int) Math.round((n1 * c1 + n2 * c2) / (c1 + c2));
+    }
+
     @PostMapping("/data/upload")
     public String uploadData(@RequestBody Map<String, Object> payload) {
         try {
+            // 1. 解析基础数据
+            String deviceId = payload.getOrDefault("deviceId", "unknown_device").toString();
             int count = Integer.parseInt(payload.get("count").toString());
             String source = payload.get("source").toString();
-            String deviceId = payload.getOrDefault("deviceId", "unknown_device").toString();
+            Double confidence = payload.containsKey("confidence") ?
+                    Double.parseDouble(payload.get("confidence").toString()) : 1.0;
 
-            // 1. 查设备，获取阈值
-            QueryWrapper<Device> query = new QueryWrapper<>();
-            query.eq("device_code", deviceId);
-            Device device = deviceMapper.selectOne(query);
+            // 2. 设备自动注册与状态维护
+            Device device = handleDeviceStatus(deviceId, source);
 
-            if (device == null) {
-                // 设备不存在，自动注册，并标记为在线
-                device = new Device();
-                device.setAlarmThreshold(50);
-                device.setDeviceCode(deviceId);
-                device.setDeviceName("自动发现设备-" + deviceId);
-                device.setDeviceType(source); // CAMERA 或 WIFI
-                device.setStatus(1);
-                device.setLastActive(LocalDateTime.now());
-                deviceMapper.insert(device);
-            } else {
-                // 设备存在，更新最后活跃时间
-                device.setLastActive(LocalDateTime.now());
-                // 只有当当前状态不是“强制下线”(0) 时，才自动标记为在线
-                if (device.getStatus() == null || device.getStatus() != 0) {
-                    device.setStatus(1);
-                }
-                deviceMapper.updateById(device);
-            }
+            // 3. 获取当前时间并去掉毫秒/微秒，锁定到“整秒”
+            //寻找“另一半”：要求 source 不同，且 log_time 的秒级精度与当前一致
+            LocalDateTime now = LocalDateTime.now().withNano(0);
+            String otherSource = "VIDEO".equals(source) ? "WIFI" : "VIDEO";
+            QueryWrapper<TrafficLog> otherQuery = new QueryWrapper<>();
+            otherQuery.eq("source_type", otherSource)
+                    // 这里的 apply 会让数据库只比较到秒
+                    .apply("DATE_FORMAT(log_time, '%Y-%m-%d %H:%i:%s') = DATE_FORMAT({0}, '%Y-%m-%d %H:%i:%s')", now)
+                    .orderByDesc("log_time")
+                    .last("LIMIT 1");
 
-            // 2. 预警判断逻辑
+            TrafficLog otherLog = trafficMapper.selectOne(otherQuery);
+            // 调用融合函数
+            int fusedCount = calculateFusedCount(count, confidence, otherLog);
+
+            // 4. 预警判断 (基于融合后的结果更稳健)
             int isAlarm = 0;
             if (device != null && device.getAlarmThreshold() != null) {
-                if (count > device.getAlarmThreshold()) {
-                    isAlarm = 1; // 触发报警
+                if (fusedCount > device.getAlarmThreshold()) {
+                    isAlarm = 1;
                 }
             }
 
-            // 3. 存日志 (带上报警标记)
+            // 5. 存储流量日志 (包含原始数据和融合数据)
             TrafficLog log = new TrafficLog();
             log.setDeviceId(deviceId);
             log.setCountNum(count);
             log.setSourceType(source);
-            log.setIsAlarm(isAlarm); // 设置报警位
+            log.setConfidence(confidence);
+            log.setFusedCount(fusedCount); // 存储融合结果
+            log.setIsAlarm(isAlarm);
             log.setLogTime(LocalDateTime.now());
             trafficMapper.insert(log);
 
-            // --- C. 存热力图坐标 ---
+            // 6. 存储热力图数据
             if (payload.containsKey("coordinates")) {
-                Object coords = payload.get("coordinates");
-                HeatmapData heatmap = new HeatmapData();
-                heatmap.setDeviceId(deviceId); // 关联设备
-                heatmap.setCoordinateJson(new ObjectMapper().writeValueAsString(coords));
-                heatmap.setLogTime(LocalDateTime.now());
-                heatmapMapper.insert(heatmap);
+                saveHeatmapData(deviceId, payload.get("coordinates"));
             }
 
             return "SUCCESS";
@@ -91,6 +107,41 @@ public class TrafficController {
             return "ERROR";
         }
     }
+
+    // 辅助方法：设备状态处理
+    private Device handleDeviceStatus(String deviceId, String source) {
+        QueryWrapper<Device> query = new QueryWrapper<>();
+        query.eq("device_code", deviceId);
+        Device device = deviceMapper.selectOne(query);
+
+        if (device == null) {
+            device = new Device();
+            device.setAlarmThreshold(50);
+            device.setDeviceCode(deviceId);
+            device.setDeviceName("自动发现-" + deviceId);
+            device.setDeviceType(source);
+            device.setStatus(1);
+            device.setLastActive(LocalDateTime.now());
+            deviceMapper.insert(device);
+        } else {
+            device.setLastActive(LocalDateTime.now());
+            if (device.getStatus() == null || device.getStatus() != 0) {
+                device.setStatus(1);
+            }
+            deviceMapper.updateById(device);
+        }
+        return device;
+    }
+
+    // 辅助方法：存储热力图
+    private void saveHeatmapData(String deviceId, Object coords) throws Exception {
+        HeatmapData heatmap = new HeatmapData();
+        heatmap.setDeviceId(deviceId);
+        heatmap.setCoordinateJson(new ObjectMapper().writeValueAsString(coords));
+        heatmap.setLogTime(LocalDateTime.now());
+        heatmapMapper.insert(heatmap);
+    }
+
     // 新增：获取今日每小时平均人数 (用于时段分析)
     // 返回格式：{ "10:00": 25, "11:00": 40, ... }
     @GetMapping("/stats/hourly")
