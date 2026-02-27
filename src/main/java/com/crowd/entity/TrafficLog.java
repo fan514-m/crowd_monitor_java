@@ -15,6 +15,11 @@ public class TrafficLog {
     private String sourceType; // "VIDEO" or "WIFI"
     private LocalDateTime logTime;
 
+    // 在 TrafficLog.java 中添加
+    private Integer isAlarm;
+    // 生成 Getter/Setter
+    public Integer getIsAlarm() { return isAlarm; }
+    public void setIsAlarm(Integer isAlarm) { this.isAlarm = isAlarm; }
     public Long getId() {
         return id;
     }

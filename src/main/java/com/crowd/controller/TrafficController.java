@@ -1,8 +1,10 @@
 package com.crowd.controller;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.crowd.entity.Device;
 import com.crowd.entity.HeatmapData;
 import com.crowd.entity.TrafficLog;
+import com.crowd.mapper.DeviceMapper;
 import com.crowd.mapper.HeatmapMapper;
 import com.crowd.mapper.TrafficMapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -16,32 +18,68 @@ import java.util.stream.Collectors;
 
 @RestController
 @RequestMapping("/api/v1")
-@CrossOrigin(origins = "*")
+@CrossOrigin
 public class TrafficController {
 
-    @Autowired
-    private TrafficMapper trafficMapper;
+    @Autowired private TrafficMapper trafficMapper;
     @Autowired private HeatmapMapper heatmapMapper;
-    // 1. 接收数据 (升级版：同时接收 count 和 coordinates)
+    @Autowired private DeviceMapper deviceMapper; // 注入 DeviceMapper
+
+    // 1. 接收数据 (含设备自动注册/保活逻辑)
     @PostMapping("/data/upload")
     public String uploadData(@RequestBody Map<String, Object> payload) {
         try {
-            // A. 存人数 (保持不变)
             int count = Integer.parseInt(payload.get("count").toString());
             String source = payload.get("source").toString();
+            String deviceId = payload.getOrDefault("deviceId", "unknown_device").toString();
+
+            // 1. 查设备，获取阈值
+            QueryWrapper<Device> query = new QueryWrapper<>();
+            query.eq("device_code", deviceId);
+            Device device = deviceMapper.selectOne(query);
+
+            if (device == null) {
+                // 设备不存在，自动注册，并标记为在线
+                device = new Device();
+                device.setAlarmThreshold(50);
+                device.setDeviceCode(deviceId);
+                device.setDeviceName("自动发现设备-" + deviceId);
+                device.setDeviceType(source); // CAMERA 或 WIFI
+                device.setStatus(1);
+                device.setLastActive(LocalDateTime.now());
+                deviceMapper.insert(device);
+            } else {
+                // 设备存在，更新最后活跃时间
+                device.setLastActive(LocalDateTime.now());
+                // 只有当当前状态不是“强制下线”(0) 时，才自动标记为在线
+                if (device.getStatus() == null || device.getStatus() != 0) {
+                    device.setStatus(1);
+                }
+                deviceMapper.updateById(device);
+            }
+
+            // 2. 预警判断逻辑
+            int isAlarm = 0;
+            if (device != null && device.getAlarmThreshold() != null) {
+                if (count > device.getAlarmThreshold()) {
+                    isAlarm = 1; // 触发报警
+                }
+            }
+
+            // 3. 存日志 (带上报警标记)
             TrafficLog log = new TrafficLog();
-            log.setDeviceId("cam_01");
+            log.setDeviceId(deviceId);
             log.setCountNum(count);
             log.setSourceType(source);
+            log.setIsAlarm(isAlarm); // 设置报警位
             log.setLogTime(LocalDateTime.now());
             trafficMapper.insert(log);
 
-            // B. 存坐标 (新增逻辑)
-            // Python 会发来一个 coordinates 列表，我们把它转成 JSON 字符串存库
+            // --- C. 存热力图坐标 ---
             if (payload.containsKey("coordinates")) {
                 Object coords = payload.get("coordinates");
                 HeatmapData heatmap = new HeatmapData();
-                // 简单粗暴：直接把 List 转成 String 存进去
+                heatmap.setDeviceId(deviceId); // 关联设备
                 heatmap.setCoordinateJson(new ObjectMapper().writeValueAsString(coords));
                 heatmap.setLogTime(LocalDateTime.now());
                 heatmapMapper.insert(heatmap);
@@ -53,86 +91,177 @@ public class TrafficController {
             return "ERROR";
         }
     }
+    // 新增：获取今日每小时平均人数 (用于时段分析)
+    // 返回格式：{ "10:00": 25, "11:00": 40, ... }
+    @GetMapping("/stats/hourly")
+    public Map<String, Double> getHourlyStats() {
+        // 这里用 MyBatis-Plus 的原生 SQL 可能会比较复杂，
+        // 为了演示方便，我们查出今天的记录在内存里算，或者写 SQL。
+        // 简单起见，我们查今天所有 VIDEO 数据
+        QueryWrapper<TrafficLog> wrapper = new QueryWrapper<>();
+        wrapper.apply("DATE(log_time) = CURDATE()");
+        wrapper.eq("source_type", "VIDEO");
+        List<TrafficLog> logs = trafficMapper.selectList(wrapper);
 
-    // 2. 查询实时数据：从数据库查最新的一条 (修改了这里！)
+        // 按小时分组求平均
+        Map<Integer, Double> stats = logs.stream()
+                .collect(Collectors.groupingBy(
+                        l -> l.getLogTime().getHour(),
+                        Collectors.averagingInt(TrafficLog::getCountNum)
+                ));
+
+        // 格式化 Key 为字符串 "10:00"
+        Map<String, Double> result = new TreeMap<>();
+        stats.forEach((hour, avg) -> {
+            result.put(String.format("%02d:00", hour), avg);
+        });
+        return result;
+    }
+
+
+    // 2. 查询实时数据 (不变，略)
     @GetMapping("/stats/realtime")
     public Map<String, Object> getRealtimeStats() {
-        // 构造查询：按时间倒序排序，取第1条
         QueryWrapper<TrafficLog> wrapper = new QueryWrapper<>();
-        wrapper.orderByDesc("log_time"); // 按时间倒序
-        wrapper.last("LIMIT 1");         // 只取一条
-
+        wrapper.orderByDesc("log_time");
+        wrapper.last("LIMIT 1");
         TrafficLog log = trafficMapper.selectOne(wrapper);
-
-        // 构造返回给前端的 JSON
         Map<String, Object> result = new HashMap<>();
         if (log != null) {
-            // 前端 JS 写的是 data.count，所以这里 key 必须叫 "count"
             result.put("count", log.getCountNum());
             result.put("timestamp", log.getLogTime());
-        } else {
-            result.put("count", 0); // 数据库没数据时显示 0
+            result.put("isAlarm", log.getIsAlarm()); // 返回报警状态
         }
         return result;
     }
 
-    // 3. 趋势图接口：分别获取 视频 和 WiFi 的最近趋势
+    // 3. 趋势图接口 (不变，略)
     @GetMapping("/stats/trend")
     public Map<String, Object> getTrendStats() {
-        // 1. 取出最近的 100 条记录 (混合了 Video 和 WiFi)
+        // ... 保持原有代码不变 ...
+        // (为节省篇幅，此处省略，使用你之前发的代码即可)
+        // 建议：如果你还没改动，记得把 TrafficLog 的 getLogTime() 格式化逻辑保留
         QueryWrapper<TrafficLog> wrapper = new QueryWrapper<>();
         wrapper.orderByDesc("log_time");
         wrapper.last("LIMIT 100");
         List<TrafficLog> logs = trafficMapper.selectList(wrapper);
-        Collections.reverse(logs); // 变成 正序 (旧 -> 新)
-
+        Collections.reverse(logs);
         DateTimeFormatter formatter = DateTimeFormatter.ofPattern("HH:mm:ss");
 
-        // 2. 筛选出 VIDEO 数据 (取最近 20 点)
-        List<TrafficLog> videoLogs = logs.stream()
-                .filter(l -> "VIDEO".equals(l.getSourceType()))
-                .collect(Collectors.toList());
-        // 截取最后 20 条，防止数据过多
+        List<TrafficLog> videoLogs = logs.stream().filter(l -> "VIDEO".equals(l.getSourceType())).collect(Collectors.toList());
         if (videoLogs.size() > 20) videoLogs = videoLogs.subList(videoLogs.size() - 20, videoLogs.size());
 
-        // 3. 筛选出 WIFI 数据 (取最近 20 点)
-        List<TrafficLog> wifiLogs = logs.stream()
-                .filter(l -> "WIFI".equals(l.getSourceType()))
-                .collect(Collectors.toList());
+        List<TrafficLog> wifiLogs = logs.stream().filter(l -> "WIFI".equals(l.getSourceType())).collect(Collectors.toList());
         if (wifiLogs.size() > 20) wifiLogs = wifiLogs.subList(wifiLogs.size() - 20, wifiLogs.size());
 
-        // 4. 组装数据
         Map<String, Object> result = new HashMap<>();
-
-        // x轴使用视频的时间
         result.put("xData", videoLogs.stream().map(l -> l.getLogTime().format(formatter)).collect(Collectors.toList()));
-
-        // y轴数据 1: 视频
         result.put("yDataVideo", videoLogs.stream().map(TrafficLog::getCountNum).collect(Collectors.toList()));
-
-        // y轴数据 2: WiFi
         result.put("yDataWifi", wifiLogs.stream().map(TrafficLog::getCountNum).collect(Collectors.toList()));
-
         return result;
     }
 
-    // 4. 热力图接口：获取最新的一组坐标
+    // 4. 热力图接口 (增加 deviceId 过滤)
     @GetMapping("/stats/heatmap")
-    public List<Map<String, Integer>> getHeatmapData() {
-        // 查最新的一条
+    public List<Map<String, Integer>> getHeatmapData(@RequestParam(required = false, defaultValue = "cam_01") String deviceId) {
         QueryWrapper<HeatmapData> wrapper = new QueryWrapper<>();
+        wrapper.eq("device_id", deviceId); // 过滤设备
         wrapper.orderByDesc("log_time");
         wrapper.last("LIMIT 1");
-        HeatmapData data = heatmapMapper.selectOne(wrapper);
 
+        HeatmapData data = heatmapMapper.selectOne(wrapper);
         if (data != null && data.getCoordinateJson() != null) {
             try {
-                // 把 String 转回 List 返回给前端
                 return new ObjectMapper().readValue(data.getCoordinateJson(), List.class);
             } catch (Exception e) {
                 e.printStackTrace();
             }
         }
-        return new ArrayList<>(); // 没数据返回空列表
+        return new ArrayList<>();
+    }
+    // 5. 新增：历史热力图查询接口
+    // 前端传参：?time=2023-10-25 14:30:00
+    @GetMapping("/stats/heatmap/history")
+    public List<Map<String, Integer>> getHistoryHeatmap(
+            @RequestParam(required = false, defaultValue = "cam_01") String deviceId,
+            @RequestParam String time) {
+
+        // 1. 解析前端传来的时间字符串
+        DateTimeFormatter df = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        LocalDateTime queryTime;
+        try {
+            queryTime = LocalDateTime.parse(time, df);
+        } catch (Exception e) {
+            // 如果时间格式不对，返回空
+            return new ArrayList<>();
+        }
+
+        // 2. 构造查询：找指定时间前后5分钟内的数据，取最接近的一条
+        QueryWrapper<HeatmapData> wrapper = new QueryWrapper<>();
+        wrapper.eq("device_id", deviceId);
+        // 只有 log_time <= 查询时间 的
+        wrapper.le("log_time", queryTime);
+        // 按时间倒序，取第一条（也就是离查询时间最近的过去数据）
+        wrapper.orderByDesc("log_time");
+        wrapper.last("LIMIT 1");
+
+        HeatmapData data = heatmapMapper.selectOne(wrapper);
+
+        if (data != null && data.getCoordinateJson() != null) {
+            try {
+                return new ObjectMapper().readValue(data.getCoordinateJson(), List.class);
+            } catch (Exception e) {
+                e.printStackTrace();
+            }
+        }
+        return new ArrayList<>();
+    }
+
+    // 新增：历史趋势查询 (按时间段)
+    // ... 引用保持不变 ...
+
+    @GetMapping("/stats/trend/history")
+    public Map<String, Object> getHistoryTrend(
+            @RequestParam String startTime,
+            @RequestParam String endTime
+    ) {
+        Map<String, Object> result = new HashMap<>();
+        try {
+            // 1. 打印日志调试，看看前端到底传了什么
+            System.out.println("查询历史区间: " + startTime + " ~ " + endTime);
+
+            // 2. 构造查询
+            QueryWrapper<TrafficLog> wrapper = new QueryWrapper<>();
+            // 确保数据库里的 log_time 是 datetime 类型
+            wrapper.ge("log_time", startTime); // 大于等于
+            wrapper.le("log_time", endTime);   // 小于等于
+            wrapper.orderByAsc("log_time");
+
+            List<TrafficLog> logs = trafficMapper.selectList(wrapper);
+
+            // 如果没查到数据，打印提示
+            if (logs.isEmpty()) {
+                System.out.println("未查到该时间段的数据");
+            }
+
+            DateTimeFormatter timeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm");
+
+            List<TrafficLog> videoLogs = logs.stream().filter(l -> "VIDEO".equals(l.getSourceType())).collect(Collectors.toList());
+            List<TrafficLog> wifiLogs = logs.stream().filter(l -> "WIFI".equals(l.getSourceType())).collect(Collectors.toList());
+
+            // 3. 组装数据 (以 Video 为主轴，防止 WiFi 数据缺失导致轴对不上)
+            List<String> xData = videoLogs.stream()
+                    .map(l -> l.getLogTime().format(timeFormatter))
+                    .collect(Collectors.toList());
+
+            result.put("xData", xData);
+            result.put("yDataVideo", videoLogs.stream().map(TrafficLog::getCountNum).collect(Collectors.toList()));
+            // 注意：实际生产中 WiFi 和 Video 时间点可能不完全一致，这里简化处理，直接取列表
+            result.put("yDataWifi", wifiLogs.stream().map(TrafficLog::getCountNum).collect(Collectors.toList()));
+
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        return result;
     }
 }

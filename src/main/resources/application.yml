@@ -6,3 +6,13 @@ spring:
 
 server:
   port: 8081
+
+# AI 助手配置（Gemini 需代理访问，DeepSeek 国内直连）
+ai:
+  provider: deepseek   # gemini | deepseek，国内建议 deepseek
+  gemini:
+    api-key: ${GEMINI_API_KEY:AIzaSyCpyFoJeeo09VaJhg_qEY6LZKQbD4DW7H0}
+    model: gemini-2.0-flash
+  deepseek:
+    api-key: ${DEEPSEEK_API_KEY:sk-bodfrkvgrrcrxypxsczcusxgurgrfcftdjutrkhyknttwsqt}   # 从 https://platform.deepseek.com 获取
+    model: deepseek-ai/DeepSeek-R1
